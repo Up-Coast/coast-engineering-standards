@@ -358,7 +358,8 @@ class Stop(OwnChecksCase):
         started = time.time()
         result = p.stop(STUB_SLEEP="60")
         self.assertLess(time.time() - started, 20)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Report this to the user now", result.stderr)
         self.assertIn("own-checks-at-stop: NOT JUDGED — the tests did not finish in 2 s", result.stdout)
         folder = Path(p.git_dir, "coast-eng-standards-gate", "own")
         self.assertTrue((folder / "s1.log").is_file())
@@ -596,12 +597,75 @@ class NotJudged(OwnChecksCase):
         self.assertIn("configured checks passed on 1 staged file(s)", retry.stdout)
         self.assertIn("already proven", p.own("--staged").stdout)
 
-    def test_a_timeout_refuses_the_commit_and_a_retry_recovers(self):
+    def timed_out(self):
         p = self.stage()
-        p.write(".coast-eng-standards/config.json", json.dumps({"own_checks": {"seconds": 2}}))
-        result = p.own("--staged", STUB_SLEEP="60")
-        self.assert_refused_unjudged(result, "the tests did not finish in 2 s", "timeout")
-        self.assertIn("own_checks.seconds in .coast-eng-standards/config.json (2 s)", result.stderr)
+        p.write(".coast-eng-standards/config.json", json.dumps({"own_checks": {"seconds": 1}}))
+        result = p.own("--staged", STUB_SLEEP="60", CLAUDE_CODE_SESSION_ID="s1")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("FAIL pre-commit own-checks:0:not-judged: the tests did not finish in 1 s", result.stderr)
+        self.assertIn("Do not retry", result.stderr)
+        self.assertNotIn("Judge these files with", result.stderr)
+        self.assertEqual(p.log()[-1]["why"], "timeout")
+        return p
+
+    def test_timeout_holds_across_commands_and_agents_until_a_real_edit(self):
+        p = self.timed_out()
+        token = p.log()[-1]["pause"]
+        os.utime(os.path.join(p.path, "src/a.ts"), None)
+        git(p.path, "add", "src/a.ts")
+        for flag in ("--staged", "--worktree"):
+            self.assertEqual(p.own(flag).returncode, 2)
+            self.assertEqual(p.log()[-1]["why"], "timeout-paused")
+            self.assertEqual(p.log()[-1]["pause"], token)
+        p.touch("src/a.ts", session="another", agent="worker")
+        self.assertIn("No tests ran", p.stop(session="another", agent="worker").stdout)
+        self.assertEqual(p.call_count(), 1)
+        self.stage("export const a = 6;\n")
+        self.assert_recovers()
+
+    def test_only_the_parent_receives_one_notification(self):
+        p = self.timed_out()
+        def notify(session="s1", agent=None):
+            return p.own("--notify", event=p.event("PostToolUseFailure", session, agent, tool_name="Bash"))
+        self.assertEqual(notify(agent="worker").stdout, "")
+        self.assertEqual(notify(session="other").stdout, "")
+        alert = json.loads(notify().stdout)
+        self.assertIn("NOT JUDGED", alert["systemMessage"])
+        self.assertEqual(alert["hookSpecificOutput"]["hookEventName"], "PostToolUseFailure")
+        self.assertEqual(alert["hookSpecificOutput"]["additionalContext"], alert["systemMessage"])
+        self.assertEqual(notify().stdout, "")
+        self.assertEqual(p.stop().returncode, 0)
+        self.assertEqual(p.call_count(), 1)
+
+    def test_worker_timeout_reaches_parent_stop_once(self):
+        p = self.stage()
+        p.write(".coast-eng-standards/config.json", json.dumps({"own_checks": {"seconds": 1}}))
+        p.touch("src/a.ts", agent="worker")
+        worker = p.stop(agent="worker", STUB_SLEEP="60")
+        self.assertEqual(worker.returncode, 0)
+        self.assertIn("NOT JUDGED", worker.stdout)
+        parent = p.stop()
+        self.assertEqual(parent.returncode, 2, parent.stdout)
+        self.assertIn("Report this to the user now", parent.stderr)
+        self.assertEqual(p.stop(active=True).returncode, 0)
+        self.assertEqual(p.call_count(), 1)
+
+    def test_resume_requires_confirmation_and_never_passes_the_check(self):
+        p = self.timed_out()
+        token = p.log()[-1]["pause"]
+        self.assertIn(token, p.own("--status").stdout)
+        self.assertEqual(p.own("--resume-timeout", token).returncode, 2)
+        def resume(answer):
+            code = (f"import sys; sys.path.insert(0, {CHECKS_DIR!r}); import own_checks; "
+                    "sys.stdin.isatty = lambda: True; "
+                    f"sys.exit(own_checks.main(['--resume-timeout', {token!r}]))")
+            return subprocess.run([sys.executable, "-c", code], cwd=p.path, capture_output=True, text=True,
+                                  env=p.env(), input=answer + "\n")
+        self.assertEqual(resume("NO").returncode, 2)
+        self.assertEqual(p.own("--staged").returncode, 2)
+        self.assertEqual(resume("RESUME").returncode, 0)
+        self.assertEqual(resume("RESUME").returncode, 2)
+        self.assertEqual(p.call_count(), 1)
         self.assert_recovers()
 
     def test_a_busy_lock_refuses_the_commit_and_names_the_holder(self):
@@ -715,14 +779,17 @@ class NotJudged(OwnChecksCase):
         p.write("src/a.ts", "export const a = 6;\n")
         p.touch("src/a.ts")
         result = p.stop(STUB_SLEEP="60")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Report this to the user now", result.stderr)
         self.assertIn("own-checks-at-stop: NOT JUDGED — the tests did not finish in 2 s", result.stdout)
-        self.assertIn("own_checks.py --worktree", result.stdout)
+        self.assertNotIn("own_checks.py --worktree", result.stdout)
         self.assertIn("a commit of these files is refused until they are judged", result.stdout)
         git(p.path, "add", "src/a.ts")
-        self.assertEqual(p.own("--staged", STUB_SLEEP="60").returncode, 2, "the stop's result was not cached as a pass")
+        self.assertEqual(p.own("--staged").returncode, 2)
         self.assertEqual(p.stop().returncode, 0)
-        self.assertIn("already proven", p.own("--staged").stdout)
+        self.assertEqual(p.own("--staged").returncode, 2)
+        self.assertEqual(p.call_count(), 1)
+        self.assertEqual(p.log()[-1]["why"], "timeout-paused")
 
     def test_an_unjudged_range_refuses_the_push_with_its_command(self):
         p = self.project

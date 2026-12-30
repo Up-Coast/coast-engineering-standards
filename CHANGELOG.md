@@ -4,6 +4,14 @@ What changes for a project that upgrades, one section per version. Every merge t
 
 ## Unreleased
 
+## 4.12.0 — 2026-12-29
+
+Pause unchanged checks after a test timeout and report the first timeout to the parent session.
+
+### Fixed
+
+- **A test timeout pauses identical checks in that checkout.** Claude can report the first timeout to the parent session without starting the same tests again.
+
 ## 4.11.1 — 2026-12-25
 
 Resolve Swift extension types across targets before treating a storage module as UI.

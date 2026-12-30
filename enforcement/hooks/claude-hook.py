@@ -76,7 +76,8 @@ name; ``verify_rules.py`` resolves it by finding the id in this file and in
   ratchet baseline. Always exits 0.
 
 * ``own-checks-at-stop`` — PostToolUse on Edit|Write|MultiEdit|NotebookEdit, Stop and
-  SubagentStop; it reads ``hook_event_name``. PostToolUse records the edited file for the
+  SubagentStop. Parent tool results, tool failures and new prompts collect pending timeout notices.
+  It reads ``hook_event_name``. PostToolUse records the edited file for the
   session (``own_checks.py --touched``) and always passes. Stop and SubagentStop run
   ``own_checks.py --stop``: format, lint, types and the related tests on the files this session
   (on SubagentStop, this agent) changed, and its exit status and stderr are the hook's. It does
@@ -881,12 +882,20 @@ def checks_script(root, name):
 
 def own_checks_at_stop(event):
     """PostToolUse (the edit tools): record the file this session touched, and pass. Stop and SubagentStop:
-    own_checks.py --stop decides, and its exit status and stderr are the hook's."""
+    own_checks.py --stop decides. Other registered events deliver pending notices to the parent."""
     root = repo_root(event)
     script = checks_script(root, "own_checks.py")
     if not script:
         return PASS
-    entry = "--touched" if event.get("hook_event_name") == "PostToolUse" else "--stop"
+    name = event.get("hook_event_name")
+    if name in ("Stop", "SubagentStop"):
+        entry = "--stop"
+    elif name == "PostToolUse" and event.get("tool_name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        entry = "--touched"
+    elif event.get("agent_id"):
+        return PASS
+    else:
+        entry = "--notify"
     done = subprocess.run([sys.executable, script, entry], input=json.dumps(event), cwd=root, capture_output=True, text=True)
     if entry == "--touched":
         return PASS

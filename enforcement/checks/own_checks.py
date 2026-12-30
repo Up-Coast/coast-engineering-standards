@@ -7,11 +7,13 @@ run when the agent ends its turn, and the push seat that trusts what it already 
     own_checks.py --range <base> <tip>   the push's own-checks seat (full_checks.where = after-merge)
     own_checks.py --worktree             direct run on unstaged, staged and untracked code, without an editor hook
     own_checks.py --staged               the pre-commit hook's run on the staged code files
+    own_checks.py --notify               deliver outstanding timeouts to the parent on a Claude event
+    own_checks.py --resume-timeout ID    operator clears one pause interactively without granting a pass
     own_checks.py --status               the last result in this checkout
 
 Exit codes of ``--range``, ``--worktree`` and ``--staged``: 0 the checks passed (or nothing needed
 one), 1 a check failed, 2 NOT JUDGED. A run that reached no verdict is never a pass and is never
-cached: the commit or push it guards is refused, with the reason and the command that judges it.
+cached as a pass. A timeout pauses the same selection until an operator enables a fresh check.
 
 The checks themselves are the pre-push hook's ``--own`` mode (one home for each platform's
 commands); this file decides WHAT is checked and WHEN, and keeps the results.
@@ -38,8 +40,8 @@ from the battery's ``gate-tests-start`` line; format, lint and the build are not
   reference, https://code.claude.com/docs/en/hooks). ``stop_hook_active`` does not excuse a
   turn: a turn the hook continued is checked again, and Claude Code ends the turn by itself
   after 8 consecutive stop-hook blocks;
-* not judged: exit 0, and stdout says NOT JUDGED with the reason and the command that judges
-  the files. The session stays usable; the commit of those files is what refuses. The causes: the
+* not judged: stdout says NOT JUDGED with the reason. A pending timeout reaches the parent
+  once via a tool or prompt event, or via exit 2 on parent Stop. Other unjudged stops exit 0. The session stays usable; the commit of those files is what refuses. The causes: the
   tests passed the time limit (the run's process group is killed), the whole run passed what a turn's
   end may take (``STOP_SECONDS``, so the hook ends inside its own timeout; a commit and a push have no
   such limit), another run held the machine lock for ``own_checks.seconds``, a signal stopped this run or the battery, no pre-push hook was found, the selected tests
@@ -60,7 +62,7 @@ otherwise it runs ``pre-push --own`` on them (same lock, same limit) and exits 1
 
 Every run appends one JSON line to ``<git common dir>/coast-eng-standards-gate/own-checks.jsonl``:
 ``{"date", "session", "files", "result": pass|fail|cached-pass|cached-fail|not-judged, "failed", "seconds"}``,
-and ``"why"`` on a not-judged line (timeout, turn-limit, lock-busy, interrupted, no-hook, no-tests, unjudged, incomplete).
+and ``"why"`` on a not-judged line (timeout, timeout-paused, turn-limit, lock-busy, interrupted, no-hook, no-tests, unjudged, incomplete).
 
 ``<prefix>OWN_COMMAND`` (the layout's env prefix, ``COAST_STANDARDS_`` by default) replaces the battery
 command ``sh <hooks dir>/pre-push`` (the tests use it). GOVERNING: agents never edit the files
@@ -74,6 +76,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -361,10 +364,11 @@ def command_for(checkout, flag):
 
 def recovery(checkout, result, flag):
     """What ends a not-judged state: the exact command, then the step that fits the cause."""
+    if result.why in ("timeout", "timeout-paused"):
+        return ["own-checks: nothing passed. Stop and report the timeout to the parent and user now. "
+                "Do not retry unchanged work or increase the limit. See --status for the pause."]
     config = checkout.layout.state_file("config.json")
     advice = {
-        "timeout": f"The time limit on the tests is own_checks.seconds in {config} ({checkout.seconds} s). "
-                   "If the tests need longer, the owner raises it.",
         "turn-limit": "The build took most of that time. The command has no such limit: it stops only the tests, "
                       "and it reuses what is already built.",
         "lock-busy": "Another check on this machine held the lock. Wait for it to end, then run the command.",
@@ -427,9 +431,112 @@ def failure_lines(checkout, log, failed):
     return section[-MOST_LINES:]
 
 
-def run_checks(checkout, key, files, most=None):
+def pause_path(checkout, hashes):
+    return os.path.join(checkout.own_dir, "timeouts", fingerprint(hashes) + ".json")
+
+
+def paused_result(path):
+    result = unjudged("timeout-paused", "unchanged files timed out earlier. No tests ran")
+    result.pause = read_json(path, {}).get("id")
+    return result
+
+
+def notices(checkout, session):
+    return os.path.join(checkout.shared_dir, "timeout-notices", sha256_bytes(session.encode()))
+
+
+def pause_timeout(checkout, path, result, session, count):
+    """Publish the refusal before releasing the machine lock. Never store source text."""
+    result.pause = secrets.token_hex(12)
+    detail = {"id": result.pause, "date": now(), "files": count, "seconds": checkout.seconds,
+              "checkout": safe_name(os.path.basename(checkout.root))}
+    write_json(path, detail)
+    # A later operator resume must not revive a cached pass from before this timeout.
+    write_json(os.path.join(checkout.own_dir, "last-timeout.json"), result.pause)
+    if session:
+        write_json(os.path.join(notices(checkout, session), result.pause + ".json"), detail)
+
+
+def parent_message(checkout, event):
+    session = event.get("session_id")
+    if not session or event.get("agent_id") or event.get("hook_event_name") == "SubagentStop":
+        return ""
+    folder = notices(checkout, session)
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return ""
+    messages = []
+    for name in sorted(names):
+        if not re.fullmatch(r"[a-f0-9]{24}\.json", name):
+            continue
+        path = os.path.join(folder, name)
+        info = read_json(path, {})
+        if not info:
+            continue
+        try:
+            os.unlink(path)  # Only one of two simultaneous parent hooks may deliver it.
+        except FileNotFoundError:
+            continue
+        messages.append(f"{safe_name(info['checkout'])}: {int(info['files'])} file(s), "
+                        f"test timeout at {int(info['seconds'])} s.")
+    if not messages:
+        return ""
+    return ("NOT JUDGED. " + " ".join(messages) +
+            " Report this to the user now. Verification is paused. Do not retry unchanged work.")
+
+
+def notify(event):
+    checkout = checkout_of(event)
+    message = parent_message(checkout, event) if checkout else ""
+    if message:
+        print(json.dumps({"systemMessage": message, "hookSpecificOutput": {
+            "hookEventName": event["hook_event_name"], "additionalContext": message}}))
+    return 0
+
+
+def pauses(checkout):
+    folder = os.path.join(checkout.own_dir, "timeouts")
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return
+    for name in sorted(names):
+        if name.endswith(".json"):
+            path = os.path.join(folder, name)
+            yield path, read_json(path, {})
+
+
+def resume_timeout(token):
+    root = repo_root(os.getcwd())
+    if not root or not re.fullmatch(r"[a-f0-9]{24}", token) or not sys.stdin.isatty():
+        print("A terminal and an exact pause ID from --status are required.", file=sys.stderr)
+        return 2
+    checkout = Checkout(root)
+    if input("After investigating the timeout, type RESUME to allow a fresh check: ") != "RESUME":
+        return 2
+    lock = lock_path(checkout)
+    if not take_lock(lock, time.time()):
+        print("Machine lock busy. No pause cleared.", file=sys.stderr)
+        return 2
+    try:
+        for path, detail in pauses(checkout):
+            if detail.get("id") == token:
+                os.unlink(path)
+                print("Pause cleared. No checks ran. Verification is still required.")
+                return 0
+        print("No such pause in this checkout.", file=sys.stderr)
+        return 2
+    finally:
+        release_lock(lock)
+
+
+def run_checks(checkout, key, files, most=None, session=None):
     """pre-push --own on the files, under the lock and the time limit on its tests. ``most`` also limits
     the whole run in seconds, the wait for the lock included."""
+    path = pause_path(checkout, {f: file_hash(checkout.root, f) for f in files})
+    if os.path.exists(path):
+        return paused_result(path)
     command = checkout.battery()
     if command is None:
         return unjudged("no-hook", "no pre-push hook was found to run the checks")
@@ -447,12 +554,19 @@ def run_checks(checkout, key, files, most=None):
         return unjudged("lock-busy", f"another run{f' (pid {pid})' if pid else ''} held the machine lock ({lock}) "
                                      f"for the whole {waiting} s")
     try:
+        # Recheck under the lock so a waiter sees a timeout from the previous holder.
+        if os.path.exists(path):
+            return paused_result(path)
+        if path != pause_path(checkout, {f: file_hash(checkout.root, f) for f in files}):
+            return unjudged("unjudged", "selected files changed while waiting for the machine lock")
         with tempfile.TemporaryDirectory(dir=checkout.own_dir) as scratch:
             listing = os.path.join(scratch, "files")
             with open(listing, "w", encoding="utf-8") as handle:
                 handle.writelines(path + "\n" for path in files)
             log = os.path.join(scratch, "output")
             result = check_listing(checkout, command, listing, log, end, most)
+            if result.why == "timeout":
+                pause_timeout(checkout, path, result, session or os.environ.get("CLAUDE_CODE_SESSION_ID"), len(files))
             if result.kind != "pass":
                 # Keep the diagnostic available at the reported path across a successful retry.
                 result.log = os.path.join(checkout.own_dir, f"{key}.log")
@@ -539,6 +653,8 @@ def record(checkout, session, files, result):
              "failed": result.failed, "seconds": result.seconds}
     if result.kind == "not-judged":
         entry["why"] = result.why
+        if getattr(result, "pause", None):
+            entry.update(pause=result.pause, checkout=safe_name(os.path.basename(checkout.root)))
     os.makedirs(checkout.shared_dir, exist_ok=True)
     with open(os.path.join(checkout.shared_dir, "own-checks.jsonl"), "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry) + "\n")
@@ -554,6 +670,7 @@ class Passes:
     """
 
     def __init__(self, checkout):
+        self.checkout = checkout
         self.path = os.path.join(checkout.own_dir, "passed.json")
         self.context = self.snapshot(checkout)
         saved = read_json(self.path, {})
@@ -567,7 +684,8 @@ class Passes:
         paths = git(checkout.root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
         if paths is None:
             return None
-        digest = hashlib.sha256(json.dumps([checkout.platform, checkout.battery()]).encode())
+        epoch = read_json(os.path.join(checkout.own_dir, "last-timeout.json"), None)
+        digest = hashlib.sha256(json.dumps([checkout.platform, checkout.battery(), epoch]).encode())
         # TypeScript creates node_modules/.cache itself. Watch package-manager metadata
         # instead of invalidating the first check when its own scratch directory appears.
         inputs = {"node_modules/.package-lock.json", "node_modules/.modules.yaml", "node_modules/.yarn-state.yml",
@@ -583,7 +701,8 @@ class Passes:
         return digest.hexdigest()
 
     def includes(self, hashes):
-        return all(value and self.files.get(path) == value for path, value in hashes.items())
+        return (all(value and self.files.get(path) == value for path, value in hashes.items())
+                and not os.path.exists(pause_path(self.checkout, hashes)))
 
     def remember(self, hashes):
         if self.context:
@@ -691,6 +810,10 @@ def stop(event):
     if not checkout:
         return 0
     codes = [stop_in(each, event) for each in [checkout] + nested_checkouts(checkout)]
+    message = parent_message(checkout, event)
+    if message:
+        print(message, file=sys.stderr)
+        return 2
     return 2 if 2 in codes else 0
 
 
@@ -701,7 +824,8 @@ def stop_in(checkout, event):
     key = session_key(event)
     hashes = {path: file_hash(checkout.root, path) for path in files}
     passes = Passes(checkout)
-    if event.get("hook_event_name") != "SubagentStop":
+    paused = os.path.exists(pause_path(checkout, hashes))
+    if not paused and event.get("hook_event_name") != "SubagentStop":
         # The files a subagent's own finish-time check already passed, unchanged since, are proven.
         hashes = {path: digest for path, digest in hashes.items() if passes.files.get(path) != digest}
         files = list(hashes)
@@ -712,16 +836,16 @@ def stop_in(checkout, event):
     tree_now = tree_state(checkout.root)
     state_file = os.path.join(checkout.own_dir, key + ".state.json")
     state = read_json(state_file, {})
-    if passes.context and state.get("passed") == print_now and state.get("passed_context") == passes.context:
+    if not paused and passes.context and state.get("passed") == print_now and state.get("passed_context") == passes.context:
         record(checkout, key, files, Result("cached-pass"))
         return 0
-    if state.get("failed") == print_now and state.get("failed_tree") == tree_now:
+    if not paused and state.get("failed") == print_now and state.get("failed_tree") == tree_now:
         record(checkout, key, files, Result("cached-fail", failed=state.get("failed_pieces", [])))
         lines = state.get("failed_lines") or [CLOSING]
         sys.stderr.write(f"{HOOK_ID}: the same files as the last check, unchanged, so it was not run again:\n"
                          + "\n".join(lines) + "\n")
         return 2
-    result = run_checks(checkout, key, files, most=STOP_SECONDS)
+    result = run_checks(checkout, key, files, most=STOP_SECONDS, session=event.get("session_id"))
     record(checkout, key, files, result)
     if result.kind == "pass":
         state.update(passed=print_now, passed_context=passes.context)
@@ -881,12 +1005,19 @@ def status():
     if not root:
         print("own-checks: not inside a git repository")
         return 0
-    last = read_json(os.path.join(Checkout(root).own_dir, "last.json"), None)
+    checkout = Checkout(root)
+    for _, detail in pauses(checkout):
+        if detail:
+            print(f"Paused {detail['id']} at {detail['date']} on {detail['files']} file(s). "
+                  "Investigate before the operator uses --resume-timeout ID.")
+    last = read_json(os.path.join(checkout.own_dir, "last.json"), None)
     if not last:
         print("own-checks: no finish-time check has run in this checkout")
         return 0
     print(f"own-checks: {last.get('result')} on {last.get('files')} file(s) at {last.get('date')} (session {last.get('session')})")
-    if last.get("result") == "not-judged":
+    if last.get("why") in ("timeout", "timeout-paused"):
+        print(f"not judged: {last['why']}. Nothing passed. Do not retry automatically.")
+    elif last.get("result") == "not-judged":
         print(f"not judged: {last.get('why') or 'no reason recorded'}. Nothing passed. Judge the changed files with: "
               f"{command_for(Checkout(root), '--worktree')}")
     seconds = ", ".join(f"{piece} {secs} s" for piece, secs in (last.get("seconds") or {}).items()) or "none"
@@ -894,7 +1025,7 @@ def status():
     return 0
 
 
-USAGE = "usage: own_checks.py --stop | --touched | --range <base> <tip> | --staged | --worktree | --status"
+USAGE = "usage: own_checks.py --stop | --touched | --range <base> <tip> | --staged | --worktree | --status | --notify | --resume-timeout ID"
 
 
 def main(argv=None):
@@ -909,6 +1040,10 @@ def main(argv=None):
 
 
 def entry(argv):
+    if argv == ["--notify"]:
+        return notify(read_event())
+    if len(argv) == 2 and argv[0] == "--resume-timeout":
+        return resume_timeout(argv[1])
     if argv == ["--stop"]:
         return stop(read_event())
     if argv == ["--touched"]:

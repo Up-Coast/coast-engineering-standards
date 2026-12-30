@@ -1,6 +1,6 @@
 # When a check stops you
 
-*Last updated: 2026-12-24*
+*Last updated: 2026-12-29*
 
 ## Reading a refusal
 
@@ -68,14 +68,14 @@ Build warnings, linter findings, formatter findings and duplicate code do not re
 2. End the turn again. Unchanged files get the same answer without running again.
 3. If something cannot be fixed, say plainly which and why. Claude Code ends the turn by itself after eight refusals in a row with no tool call between them.
 
-`own-checks-at-stop: NOT JUDGED` does not hold the turn, and it is not a pass. The check reached no verdict: its tests did not finish within `own_checks.seconds`, the whole check took longer than a turn's end may, it waited that long for another session's check, was interrupted, or ran none of the tests it selected. The turn ends and the line names the command that judges the files.
+`own-checks-at-stop: NOT JUDGED` means verification is incomplete. Stop and report the first test timeout. The parent may receive one follow-up to report it. Identical attempts in this checkout stay paused.
 
 ## "FAIL pre-commit own-checks:0:not-judged: …"
 
 **Means:** the finish-time check on the staged files reached no verdict, so the commit is refused (exit 2). Nothing was cached as a pass.
 
 1. Read the reason on the line.
-2. Run the command the refusal prints, for example `python3 .coast-eng-standards/checks/own_checks.py --staged`.
+2. For a test timeout, follow the recovery steps linked below. For other causes, follow the printed instructions, for example `python3 .coast-eng-standards/checks/own_checks.py --staged`.
 3. Commit again once it passes.
 
 [The commit was refused: NOT JUDGED](where-the-checks-run.md#the-commit-was-refused-not-judged) lists each reason and its fix. The push under `after-merge` prints the same refusal as `FAIL pre-push own-checks:0:not-judged: …`.
