@@ -1,6 +1,6 @@
 # Options
 
-*Last updated: 2026-12-25*
+*Last updated: 2026-12-29*
 
 Every setting you can change, and where it lives. The installer creates all of these files in a `.coast-eng-standards/` folder in your project.
 
@@ -388,12 +388,12 @@ A check that reaches no verdict is `NOT JUDGED`. It is never a pass and is never
 
 | Where | A failed check | Not judged |
 |---|---|---|
-| The end of a Claude Code turn | The turn cannot end (exit 2) | The turn ends. The reason and the command that judges the files are printed. |
+| The end of a Claude Code turn | The turn cannot end (exit 2) | A pending timeout can hold the parent turn once to report it. Other unjudged turns end. |
 | `own_checks.py --staged` (the commit) | Refused, exit 1 | Refused, exit 2, `FAIL pre-commit own-checks:0:not-judged: <reason>` |
 | `own_checks.py --range` (the push under `after-merge`) | Refused, exit 1 | Refused, exit 2 |
 | `own_checks.py --worktree` | Exit 1 | Exit 2 |
 
-The causes are a time limit, a busy machine lock, an interrupted run, a missing hook, selected tests that ran nothing, a piece that could not run what it selected, and a run that ended before every piece reported. [The commit was refused: NOT JUDGED](where-the-checks-run.md#the-commit-was-refused-not-judged) lists the fix for each. `own_checks.py --status` prints the last result and, for a result that was not judged, the reason and the command.
+The causes are a time limit, a busy machine lock, an interrupted run, a missing hook, selected tests that ran nothing, a piece that could not run what it selected, and a run that ended before every piece reported. [The commit was refused: NOT JUDGED](where-the-checks-run.md#the-commit-was-refused-not-judged) lists the fix for each. `own_checks.py --status` prints active pause IDs, the last result and any reason verification could not finish.
 
 When the checks cannot tell which tests a change reaches, the tests piece runs the whole suite and prints the reason: a Swift package or Gradle project whose module graph gave no selection, an Xcode project whose project file or scheme does not prove the mapping, a web project whose test script is not Jest or Vitest, a Python change the import graph does not cover.
 
@@ -407,7 +407,7 @@ When the checks cannot tell which tests a change reaches, the tests piece runs t
 
 - The check can reuse a pass for matching paths, contents and checkout inputs.
 - Checks from several sessions on one machine run one at a time.
-- Tests that have not finished after `own_checks.seconds` are stopped, and the check is reported as not judged. The turn ends, and a commit of those files is refused until they are judged.
+- Tests that have not finished after `own_checks.seconds` are stopped, and the check is reported as not judged. The same paths and contents stay paused in that checkout. A commit still requires verification.
 - The build is not counted against the limit. For an Xcode project and a Swift package the tests are built first and the clock starts when they run. For the other platforms it starts with the test command, which may compile first.
 - At the end of a turn the whole check, its build included, is stopped after 14 minutes, because Claude Code stops a hook after 15. A commit has no such limit.
 - Switch off one piece with `own_checks.off`, or the whole check with `session_hooks.off`.

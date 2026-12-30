@@ -1,6 +1,6 @@
 # Where the checks run
 
-*Last updated: 2026-12-24*
+*Last updated: 2026-12-29*
 
 This page says which checks run at each moment, on which machine, and how long they take. Pick a setup below, then set the keys it names in `.coast-eng-standards/config.json`. Every key and flag is described once, in [Options](options.md).
 
@@ -137,11 +137,11 @@ Watch the hours three ways:
 
 ### The commit was refused: NOT JUDGED
 
-**Means:** the finish-time check had something to judge and reached no verdict. That is never a pass and is never cached. The commit (and under `after-merge` the push) is refused with `FAIL pre-commit own-checks:0:not-judged: <reason>`, exit 2, and the command that judges the files again.
+**Means:** the finish-time check had something to judge and reached no verdict. The check records no pass. The commit (and under `after-merge` the push) is refused with `FAIL pre-commit own-checks:0:not-judged: <reason>`, exit 2.
 
 | Reason printed | Cause | What to do |
 |---|---|---|
-| `the tests did not finish in N s` | The tests passed the time limit. The run was stopped. | Run the printed command. If the tests need longer, the owner raises `own_checks.seconds`. |
+| `the tests did not finish in N s` | The tests passed the time limit. The run was stopped. | Stop and report the timeout. Follow the recovery steps below. |
 | `the checks did not finish in N s, the longest a turn's end may take` | The build and the tests together took longer than a turn's end may. | Run the printed command. It limits only the tests, and it reuses what is already built. |
 | `another run (pid N) held the machine lock` | Another session's check ran for the whole limit. | Wait for it, then run the printed command. |
 | `the run was stopped (SIGTERM)` or `a signal stopped the checks` | The check was interrupted. Its processes were stopped and the lock released. | Run the printed command. |
@@ -150,7 +150,14 @@ Watch the hours three ways:
 | `tests: <reason>` | A piece could not run what it selected, for example a project with test files and no test script. | Do what the reason names. |
 | `the checks ended without a result for …` | The run ended before every piece reported. | Run the printed command and read its whole output. |
 
-The printed command is one of:
+**Recover after a test timeout**
+
+1. Stop automatic retries and report the unverified work. Review the saved log and investigate the slow tests.
+2. Run `python3 .coast-eng-standards/checks/own_checks.py --status` in the affected checkout. An unchanged selection reports `timeout-paused` without launching tests.
+3. If the selected code changed, check the new contents normally. For unchanged files, the operator can run `python3 .coast-eng-standards/checks/own_checks.py --resume-timeout ID` in a terminal. Replace `ID` with the matching pause ID and type `RESUME`.
+4. Run the required check. Clearing the pause grants no pass. A new timeout creates a new pause.
+
+For other causes, follow the printed recovery instructions. The local commands are listed below.
 
 ```sh
 python3 .coast-eng-standards/checks/own_checks.py --staged     # what the commit checks
@@ -159,7 +166,7 @@ python3 .coast-eng-standards/checks/own_checks.py --worktree   # every changed c
 
 Each exits 0 when the checks passed, 1 when a check failed and 2 when nothing was judged.
 
-When Claude Code ends a turn, the same result prints `NOT JUDGED` with the command and lets the turn end. An interrupted or slow session stays usable. The commit of those files is what refuses.
+When Claude Code ends a turn, the same result prints `NOT JUDGED` with a reason. A pending test timeout can hold the parent turn once so Claude can report it.
 
 A skip with a proven reason is a pass, not a gap: no test file belongs to the change, no test target depends on what changed, a piece is in `own_checks.off`, or a dated exception excuses the seat.
 

@@ -219,6 +219,17 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task|TaskOutput|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/{session_hook}\" own-checks-at-stop",
+            "statusMessage": "rules: own-checks-at-stop (reporting timeouts)",
+            "timeout": 30
+          }
+        ]
       }
     ],
     "Stop": [
@@ -259,6 +270,12 @@
             "command": "python3 \"${CLAUDE_PROJECT_DIR}/{session_hook}\" deploy-needs-ask",
             "statusMessage": "rules: deploy-needs-ask (noting the message)",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/{session_hook}\" own-checks-at-stop",
+            "statusMessage": "rules: own-checks-at-stop (reporting timeouts)",
+            "timeout": 30
           }
         ]
       }
@@ -271,6 +288,19 @@
             "command": "python3 \"${CLAUDE_PROJECT_DIR}/{session_hook}\" rules-at-start",
             "statusMessage": "rules: rules-at-start",
             "timeout": 600
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task|TaskOutput|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/{session_hook}\" own-checks-at-stop",
+            "statusMessage": "rules: own-checks-at-stop (reporting timeouts)",
+            "timeout": 30
           }
         ]
       }

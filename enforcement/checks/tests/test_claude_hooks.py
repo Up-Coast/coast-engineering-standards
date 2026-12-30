@@ -591,7 +591,7 @@ class SettingsFile(unittest.TestCase):
             settings = json.load(handle)
         self.assertEqual(set(settings), {"_comment", "disableAllHooks", "permissions", "hooks"})
         events = settings["hooks"]
-        self.assertEqual(set(events), {"PreToolUse", "PostToolUse", "Stop", "SubagentStop", "UserPromptSubmit", "SessionStart"})
+        self.assertEqual(set(events), {"PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SubagentStop", "UserPromptSubmit", "SessionStart"})
         for event, groups in events.items():
             for group in groups:
                 for entry in group["hooks"]:
@@ -657,6 +657,9 @@ class SettingsFile(unittest.TestCase):
         self.assertIn("full-run-once", wired("PreToolUse", "Bash"))
         self.assertIn("deploy-needs-ask", wired("PreToolUse", "Bash"))
         self.assertIn("deploy-needs-ask", wired("UserPromptSubmit"))
+        self.assertIn("own-checks-at-stop", wired("UserPromptSubmit"))
+        for event in ("PostToolUse", "PostToolUseFailure"):
+            self.assertIn("own-checks-at-stop", wired(event, "Agent|Task|TaskOutput|Bash|PowerShell"))
         for hook_id in ("own-checks-at-stop", "full-run-once", "deploy-needs-ask"):
             with open(HOOK, encoding="utf-8") as handle:
                 self.assertIn(f'"{hook_id}"', handle.read(), "verify_rules.py resolves session:<id> in both files")
@@ -716,6 +719,21 @@ class OwnChecksAtStop(HookCase):
                            "say plainly which you could not fix")
         with open(self.calls, encoding="utf-8") as handle:
             self.assertEqual(handle.read().split(), ["Sources/App/HomeView.swift"])
+
+    def test_agent_result_delivers_queued_timeout_once(self):
+        import hashlib
+        folder = ".git/coast-eng-standards-gate/timeout-notices/" + hashlib.sha256(b"test").hexdigest()
+        self.repo.write(folder + "/" + "a" * 24 + ".json", json.dumps({"checkout": "child", "files": 3, "seconds": 7}))
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Agent"}
+        def hook(payload):
+            return self.repo.hook("own-checks-at-stop", payload, env=self.env())
+        self.assertEqual(hook(dict(event, agent_id="child")).stdout, "")
+        delivery = hook(event)
+        self.assertEqual(delivery.returncode, 0, delivery.stderr)
+        context = json.loads(delivery.stdout)["hookSpecificOutput"]
+        self.assertIn("test timeout at 7 s", context["additionalContext"])
+        self.assertEqual(hook(event).stdout, "")
+        self.assertFalse(os.path.exists(self.calls))
 
     def test_a_passing_check_lets_the_turn_end(self):
         self.edit("Sources/App/HomeView.swift")
